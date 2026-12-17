@@ -360,17 +360,16 @@ def sync_credentials_back(macos_creds: str) -> None:
 def resolve_gh_token() -> str:
     """Return a GitHub token to inject into the container, or "".
 
-    Backend-agnostic on purpose. `gh auth token` resolves whatever the host's
-    gh would use -- the system keyring / macOS keychain ("secure storage"), the
-    plaintext ~/.config/gh/hosts.yml, or the GH_TOKEN/GITHUB_TOKEN env vars --
-    so we never have to know which backend the host configured. Mounting
-    ~/.config/gh alone is *not* enough: with secure storage the token lives in
-    the keychain and hosts.yml holds none, so the agent would silently see
-    "not logged in".
-
-    If the gh binary isn't on the host PATH we can't ask it, so fall back to the
-    env vars directly (covers hosts that authenticate purely via GH_TOKEN).
+    Priority:
+      1. CLAUDE_SANDBOX_GH_TOKEN -- agent-specific token (set this to avoid
+         sharing your personal gh credentials with the sandbox).
+      2. `gh auth token` -- resolves whatever the host gh would use (keychain,
+         hosts.yml, or GH_TOKEN env var).
+      3. GH_TOKEN / GITHUB_TOKEN env vars -- last-resort fallback.
     """
+    sandbox_token = os.environ.get("CLAUDE_SANDBOX_GH_TOKEN")
+    if sandbox_token:
+        return sandbox_token
     if shutil.which("gh") is not None:
         result = subprocess.run(
             ["gh", "auth", "token"],
