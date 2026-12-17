@@ -697,6 +697,47 @@ class TestReattachPath:
         assert not run_called, "docker_run should NOT be called on reattach"
 
 
+class TestPerSessionHostEnv:
+    """Each attached session must carry its own launcher env, not the first one's.
+
+    Before fix: SUPERSET_* vars were set only at `docker run`. The keepalive
+    container outlives the tab that started it, so every later `docker exec`
+    (another tab, or a reopen) inherited the first tab's SUPERSET_TERMINAL_ID.
+    Its agent hooks then reported against a dead terminal and the new tab never
+    got status badges.
+    """
+
+    def test_docker_exec_passes_env_args_before_container(self, monkeypatch):
+        called_with = []
+
+        def fake_run(cmd_args, **kwargs):
+            called_with.extend(cmd_args)
+            r = mock.MagicMock()
+            r.returncode = 0
+            return r
+
+        monkeypatch.setattr(launch.subprocess, "run", fake_run)
+        launch.docker_exec("my-container", ["claude"], env_args=["-e", "SUPERSET_TERMINAL_ID=t2"])
+        i = called_with.index("SUPERSET_TERMINAL_ID=t2")
+        assert called_with[i - 1] == "-e"
+        assert i < called_with.index("my-container"), "env args must precede the container name"
+
+    def test_host_env_args_reads_current_env_with_rewrites(self, monkeypatch):
+        env = {
+            "SUPERSET_TERMINAL_ID": "t2",
+            "SUPERSET_HOST_AGENT_HOOK_URL": "http://127.0.0.1:48824/trpc/notifications.hook",
+            "OTHER": "x",
+        }
+        args = launch.host_env_args(launch.SUPERSET_HOST, env)
+        assert args == [
+            "-e", "SUPERSET_HOST_AGENT_HOOK_URL=http://host.docker.internal:48824/trpc/notifications.hook",
+            "-e", "SUPERSET_TERMINAL_ID=t2",
+        ]
+
+    def test_generic_profile_forwards_nothing_on_exec(self):
+        assert launch.host_env_args(launch.GENERIC_HOST, {"SUPERSET_TERMINAL_ID": "t2"}) == []
+
+
 class TestDangerouslySkipPermissions:
     """--dangerously-skip-permissions flag behaviour."""
 

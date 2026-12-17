@@ -113,6 +113,22 @@ SUPERSET_HOST = HostProfile(
 _HOST_PROFILES = {p.name: p for p in (GENERIC_HOST, SUPERSET_HOST)}
 
 
+def host_env_args(host_profile: HostProfile, env) -> list[str]:
+    """Return `-e KEY=VALUE` args forwarding *env*'s launcher vars.
+
+    Values go through the profile's rewrites (localhost -> host.docker.internal)
+    so callbacks reach the host, not the container loopback.
+    """
+    args = []
+    for key in sorted(env):
+        if any(key.startswith(prefix) for prefix in host_profile.env_prefixes):
+            value = env[key]
+            for pattern, repl in host_profile.rewrites:
+                value = pattern.sub(repl, value)
+            args += ["-e", f"{key}={value}"]
+    return args
+
+
 def detect_host_profile(env) -> HostProfile:
     """Return the HostProfile for the current launcher.
 
@@ -609,15 +625,10 @@ def build_docker_args(
     # localhost/127.0.0.1 would silently fail without this.
     args += ["--add-host", "host.docker.internal:host-gateway"]
 
-    # Host (launcher) profile: forward its env vars (rewriting localhost
-    # references so callbacks reach the host, not the container loopback) and
-    # bind-mount any directories it points at.
-    for key in sorted(os.environ):
-        if any(key.startswith(prefix) for prefix in host_profile.env_prefixes):
-            value = os.environ[key]
-            for pattern, repl in host_profile.rewrites:
-                value = pattern.sub(repl, value)
-            args += ["-e", f"{key}={value}"]
+    # Host (launcher) profile: forward its env vars and bind-mount any
+    # directories it points at. These env vars are only the container's
+    # defaults; each session re-sends its own on `docker exec` (see main()).
+    args += host_env_args(host_profile, os.environ)
     for env_name in host_profile.mount_envs:
         mount_dir = os.environ.get(env_name, "")
         if mount_dir and pathlib.Path(mount_dir).is_dir():
@@ -650,10 +661,15 @@ def docker_run(args: list[str], image: str) -> None:
     )
 
 
-def docker_exec(name: str, container_argv: list[str]) -> int:
-    """Attach an interactive session running *container_argv*; return its exit code."""
+def docker_exec(name: str, container_argv: list[str], env_args: list[str] = ()) -> int:
+    """Attach an interactive session running *container_argv*; return its exit code.
+
+    *env_args* (`-e KEY=VALUE` pairs) override the container's env for this
+    session only.
+    """
     result = subprocess.run(
-        ["docker", "exec", "-it", name, "/usr/local/bin/entrypoint.sh"] + container_argv,
+        ["docker", "exec", "-it", *env_args, name, "/usr/local/bin/entrypoint.sh"]
+        + container_argv,
     )
     return result.returncode
 
@@ -707,9 +723,17 @@ def main() -> None:
         if prompt:
             container_argv.append(prompt)
 
+    # --- per-session launcher env -------------------------------------------
+    # The keepalive container outlives the tab that started it, so its env
+    # holds the *first* tab's launcher vars. Re-send this tab's own on every
+    # exec, or a later tab's agent hooks report against a dead terminal id
+    # (e.g. SUPERSET_TERMINAL_ID) and it never gets status badges.
+    host_profile = detect_host_profile(os.environ)
+    session_env = host_env_args(host_profile, os.environ)
+
     # --- reattach if container already running ------------------------------
     if container_is_running(name):
-        rc = docker_exec(name, container_argv)
+        rc = docker_exec(name, container_argv, session_env)
         sys.exit(rc)
 
     # Fresh container: bootstrap credentials from macOS keychain if needed.
@@ -733,13 +757,14 @@ def main() -> None:
         image=image,
         network=network,
         claude_json_tmp=claude_json_tmp,
+        host_profile=host_profile,
         gh_token=gh_token,
     )
 
     docker_run(docker_args, image)
 
     # Attach an interactive session (agent or shell).
-    rc = docker_exec(name, container_argv)
+    rc = docker_exec(name, container_argv, session_env)
     sys.exit(rc)
 
 
